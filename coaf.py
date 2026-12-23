@@ -588,3 +588,216 @@ def tanimoto_similarity(
     if first_bv.GetNumBits() != second_bv.GetNumBits():
         raise ValueError("Fingerprints must have the same length")
     return float(DataStructs.TanimotoSimilarity(first_bv, second_bv))
+
+
+
+
+def connectivity_smiles(smiles: str, marker_symbol: str = "Hg") -> str:
+    """Return the canonical parent SMILES with a terminal root marker replaced by H.
+
+    Attachment markers must have exactly one SINGLE bond and appear exactly
+    once in a connected molecule. This restores the parent atom's valence,
+    including aromatic [nH] when the marker was attached to pyrrole-like N.
+
+    The resulting parent is the H-capped molecule, not an unsatisfied radical
+    or the product of replacing the marker with an O or N atom.
+    """
+    mol = _parse_smiles(smiles)
+    if len(Chem.GetMolFrags(mol)) != 1:
+        raise COAFError("The molecule must contain exactly one connected component")
+    root_idx = _attachment_marker_index(mol, marker_symbol)
+    root = mol.GetAtomWithIdx(root_idx)
+    if root.GetDegree() != 1:
+        raise COAFError("The attachment marker must have exactly one bond")
+    bond = root.GetBonds()[0]
+    if bond.GetBondType() != Chem.BondType.SINGLE:
+        raise COAFError("The attachment marker must have a single bond")
+
+    editable = Chem.RWMol(mol)
+    editable.ReplaceAtom(root_idx, Chem.Atom(1))  # [Hg]-X -> [H]-X
+    parent = editable.GetMol()
+    Chem.SanitizeMol(parent)
+    parent = Chem.RemoveHs(parent)  # implicit H; restores [nH] where necessary
+    Chem.SanitizeMol(parent)
+    return Chem.MolToSmiles(parent, canonical=True, isomericSmiles=True)
+
+
+def ecfp_connectivity_fingerprint(
+    smiles: str,
+    radius: int = 3,
+    n_bits: int = 1024,
+    marker_symbol: str = "Hg",
+):
+    """Connectivity-only ECFP (RDKit bit vector); existing Morgan method."""
+    parent = connectivity_smiles(smiles, marker_symbol=marker_symbol)
+    return ecfp_fingerprint(parent, radius=radius, n_bits=n_bits)
+
+
+def coaf_connectivity_features(
+    smiles: str,
+    radius: int = 3,
+    marker_symbol: str = "Hg",
+):
+    """Undirected, unrooted COAF-C WL feature multiset.
+
+    Uses the SAME RDKit Morgan atom invariants and bond/ring invariants as
+    COAF, and includes iteration-zero features. It differs only by dropping
+    the root node and merging all edge directions into one neighbor multiset.
+    """
+    if radius < 0:
+        raise ValueError(f"radius must be >= 0, got {radius}")
+    parent = connectivity_smiles(smiles, marker_symbol=marker_symbol)
+    mol = _parse_smiles(parent)
+    invariants = rdMolDescriptors.GetConnectivityInvariants(
+        mol, includeRingMembership=True
+    )
+    labels = {atom.GetIdx(): int(invariants[atom.GetIdx()]) for atom in mol.GetAtoms()}
+    features = Counter((0, label) for label in labels.values())
+
+    # The adjacency is fixed; only the WL labels evolve.
+    neighbors = {atom.GetIdx(): [] for atom in mol.GetAtoms()}
+    for bond in mol.GetBonds():
+        first, second = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        attrs = (str(bond.GetBondType()), bond.IsInRing())
+        neighbors[first].append((second, attrs))
+        neighbors[second].append((first, attrs))
+
+    for iteration in range(1, radius + 1):
+        refined = {}
+        for node_id in sorted(labels):
+            contributions = tuple(sorted(
+                (bond_type, in_ring, labels[neighbor_id])
+                for neighbor_id, (bond_type, in_ring) in neighbors[node_id]
+            ))
+            refined[node_id] = (labels[node_id], contributions)
+        labels = refined
+        features.update((iteration, label) for label in labels.values())
+    return features
+
+
+def coaf_connectivity_fingerprint(
+    smiles: str,
+    radius: int = 3,
+    n_bits: int = 1024,
+    marker_symbol: str = "Hg",
+):
+    """COAF-C binary fingerprint; same SHA-256 folding as original COAF."""
+    features = coaf_connectivity_features(
+        smiles, radius=radius, marker_symbol=marker_symbol
+    )
+    return _fold_binary_features(features, n_bits)
+
+
+def _connectivity_fingerprint_for_family(
+    smiles: str, descriptor: str, radius: int, n_bits: int, marker_symbol: str
+):
+    family = descriptor.upper().replace("_", "-")
+    if family in ("ECFP", "ECFP-RN"):
+        return ecfp_connectivity_fingerprint(smiles, radius, n_bits, marker_symbol)
+    if family == "COAF":
+        return coaf_connectivity_fingerprint(smiles, radius, n_bits, marker_symbol)
+    raise ValueError("descriptor must be 'ECFP' or 'COAF'")
+
+
+def _rooted_fingerprint_for_family(
+    smiles: str, descriptor: str, radius: int, n_bits: int, marker_symbol: str
+):
+    family = descriptor.upper().replace("_", "-")
+    if family in ("ECFP", "ECFP-RN"):
+        # Hg remains an ordinary atom, exactly as in the manuscript baseline.
+        return ecfp_fingerprint(
+            smiles, radius=radius, n_bits=n_bits, marker_symbol=marker_symbol
+        )
+    if family == "COAF":
+        return coaf_fingerprint_from_smiles(
+            smiles, radius=radius, n_bits=n_bits, marker_symbol=marker_symbol
+        )
+    raise ValueError("descriptor must be 'ECFP' or 'COAF'")
+
+
+def connectivity_similarity(
+    smiles_a: str,
+    smiles_b: str,
+    descriptor: str = "COAF",
+    radius: int = 3,
+    n_bits: int = 1024,
+    marker_symbol: str = "Hg",
+) -> float:
+    """Return S_C for a molecular pair, for ECFP or COAF-C."""
+    first = _connectivity_fingerprint_for_family(
+        smiles_a, descriptor, radius, n_bits, marker_symbol
+    )
+    second = _connectivity_fingerprint_for_family(
+        smiles_b, descriptor, radius, n_bits, marker_symbol
+    )
+    return tanimoto_similarity(first, second)
+
+
+def similarity_components(
+    smiles_a: str,
+    smiles_b: str,
+    descriptor: str = "COAF",
+    radius: int = 3,
+    n_bits: int = 1024,
+    marker_symbol: str = "Hg",
+) -> dict:
+    """Return {'S_C': connectivity, 'S_R': rooted, 'S_O': S_R - S_C}.
+
+    S_O is a signed contribution, not a 0-to-1 similarity measure.
+    Each descriptor family uses its OWN connectivity fingerprint.
+    """
+    s_c = connectivity_similarity(
+        smiles_a, smiles_b, descriptor, radius, n_bits, marker_symbol
+    )
+    rooted_a = _rooted_fingerprint_for_family(
+        smiles_a, descriptor, radius, n_bits, marker_symbol
+    )
+    rooted_b = _rooted_fingerprint_for_family(
+        smiles_b, descriptor, radius, n_bits, marker_symbol
+    )
+    s_r = tanimoto_similarity(rooted_a, rooted_b)
+    return {"S_C": s_c, "S_R": s_r, "S_O": s_r - s_c}
+
+
+def orientational_similarity(
+    smiles_a: str,
+    smiles_b: str,
+    descriptor: str = "COAF",
+    radius: int = 3,
+    n_bits: int = 1024,
+    marker_symbol: str = "Hg",
+) -> float:
+    """Return signed orientational contribution S_O = S_R - S_C."""
+    return similarity_components(
+        smiles_a, smiles_b, descriptor, radius, n_bits, marker_symbol
+    )["S_O"]
+
+
+def similarity_components_both(
+    smiles_a: str,
+    smiles_b: str,
+    radius: int = 3,
+    n_bits: int = 1024,
+    marker_symbol: str = "Hg",
+) -> dict:
+    """Convenience function to calculate both descriptor-family decompositions."""
+    return {
+        family: similarity_components(
+            smiles_a, smiles_b, descriptor=family,
+            radius=radius, n_bits=n_bits, marker_symbol=marker_symbol
+        )
+        for family in ("ECFP", "COAF")
+    }
+
+
+# Make appended names available to `from coaf import *` as well.
+__all__.extend([
+    "connectivity_smiles",
+    "ecfp_connectivity_fingerprint",
+    "coaf_connectivity_features",
+    "coaf_connectivity_fingerprint",
+    "connectivity_similarity",
+    "similarity_components",
+    "orientational_similarity",
+    "similarity_components_both",
+])
