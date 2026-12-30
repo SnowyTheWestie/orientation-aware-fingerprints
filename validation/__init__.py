@@ -14,6 +14,7 @@ from .two_component_similarity import (
     TwoComponentResults,
     load_two_component_dataset,
     run_two_component_benchmark,
+)
 from .matched_topology import (
     MatchedTopologyConfig,
     MatchedTopologyResults,
