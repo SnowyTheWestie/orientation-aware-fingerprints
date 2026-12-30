@@ -14,14 +14,6 @@ from .two_component_similarity import (
     TwoComponentResults,
     load_two_component_dataset,
     run_two_component_benchmark,
-)
-from .attachment_site_discrimination import (
-    AttachmentSiteConfig,
-    AttachmentSiteDataset,
-    AttachmentSiteResults,
-    load_attachment_site_dataset,
-    run_attachment_site_analysis,
-)
 from .matched_topology import (
     MatchedTopologyConfig,
     MatchedTopologyResults,
@@ -42,9 +34,4 @@ __all__ = [
     "TwoComponentResults",
     "load_two_component_dataset",
     "run_two_component_benchmark",
-    "AttachmentSiteConfig",
-    "AttachmentSiteDataset",
-    "AttachmentSiteResults",
-    "load_attachment_site_dataset",
-    "run_attachment_site_analysis",
 ]
